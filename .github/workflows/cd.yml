@@ -1,33 +1,43 @@
 name: CD
-
-# Continuous Deployment
-
+# Continuous Deployment of the back end, gated on its tests.
 on:
   push:
     branches: [ main ]
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
-  deploy:
+  test:
+    name: Lint and test back end
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
-      - name: Install tooling
-        run: pip install cfn-lint aws-sam-cli
-
+      - name: Install cfn-lint
+        run: pip install cfn-lint
       - name: Lint template
         run: cfn-lint template.yaml
-
+      - name: Run backend unit tests
+        run: python -m unittest discover -s tests -v
+  deploy:
+    needs: test   # nothing deploys unless the tests passed
+    runs-on: ubuntu-latest
+    concurrency:   # shared with release.yml so two deploys never hit the stack at once
+      group: deploy-noise-exposure-backend-dev
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install tooling
+        run: pip install aws-sam-cli
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -35,10 +45,8 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
           aws-region: us-east-1
-
       - name: SAM build
         run: sam build --use-container
-
       - name: SAM deploy
         run: |
           sam deploy \
@@ -50,4 +58,5 @@ jobs:
             --parameter-overrides \
               EnvName=dev \
               LabRoleArn=${{ secrets.LAB_ROLE_ARN }} \
-              AlertEmail=${{ secrets.ALERT_EMAIL }}
+              AlertEmail=${{ secrets.ALERT_EMAIL }} \
+              DataBucketName=${{ vars.DATA_BUCKET_NAME || 'noise-exposure-data-cup2' }}

@@ -1,0 +1,4 @@
+# Model assets must reach the app byte-for-byte. Without this, core.autocrlf converted yamnet_labels.txt to CRLF on Windows checkout, which broke the label match and silently disabled on-device classification.
+noisesense-app/assets/models/*.txt  text eol=lf
+noisesense-app/assets/models/*.json text eol=lf
+noisesense-app/assets/models/*.tflite binary

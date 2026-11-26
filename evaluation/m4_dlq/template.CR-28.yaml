@@ -1,0 +1,592 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Noise Exposure backend (proof-of-concept)
+
+Parameters:
+  EnvName:
+    Type: String
+    Default: dev
+    AllowedPattern: '[a-z0-9-]+'
+    Description: Environment name used for resource naming (e.g. dev, test).
+  LabRoleArn:
+    Type: String
+    Description: >
+      ARN of the provided LabRole. Used as the execution role for every
+      Lambda and Step Functions resource.
+    AllowedPattern: '^arn:aws:iam::\d{12}:role/LabRole$'
+  ThresholdDbA:
+    Type: String
+    Default: '70'
+    Description: dB(A) threshold above which a noise-exposure alert is raised.
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: email to receive alerts.
+  DataBucketName:
+    Type: String
+    Default: noise-exposure-data-cup2
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: Globally unique S3 bucket name; change it when deploying to a new account.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 10
+    MemorySize: 128
+    Architectures:
+      - x86_64
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
+
+Resources:
+  ## SSM ##
+  AppNameParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/noise/${EnvName}/app-name'
+      Type: String
+      Value: noise-exposure-backend
+      Description: Application name for the noise-exposure backend.
+
+
+      ## NoSQL DATABASE ##
+  NoiseTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'noise-data-${EnvName}'
+      BillingMode: PAY_PER_REQUEST         
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH                     # partition key
+        - AttributeName: SK
+          KeyType: RANGE                    # sort key
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES  # enables downstream triggers
+      SSESpecification:
+        SSEEnabled: true                    # encryption at rest with the customer-managed KMS key
+        SSEType: KMS
+        KMSMasterKeyId: !Ref NoiseKey       
+      Tags:
+        - Key: project
+          Value: noise-exposure
+        - Key: env
+          Value: !Ref EnvName
+
+
+          ## STORAGE ##
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref DataBucketName
+      PublicAccessBlockConfiguration:       #blocking public access
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms         # encryption at rest with the customer-managed KMS key
+              KMSMasterKeyID: !GetAtt NoiseKey.Arn
+            BucketKeyEnabled: true          # to reduce KMS request cost
+      Tags:
+        - Key: project
+          Value: noise-exposure
+        - Key: env
+          Value: !Ref EnvName
+
+
+          ## COGNITO ##
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub 'noise-users-${EnvName}'
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email        # Password reset codes go to the verified email address only.
+            Priority: 1
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false     
+      EmailConfiguration:
+        EmailSendingAccount: COGNITO_DEFAULT 
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub 'noise-app-client-${EnvName}'
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false                
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH #SRP is the flow the Flutter front end client uses: the password never leaves the device.
+        - ALLOW_USER_PASSWORD_AUTH          # lets the seed client get a JWT via username/password
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+
+
+                  ## PARAMETERS ##
+  TableNameParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/noise/${EnvName}/table-name'
+      Type: String
+      Value: !Ref NoiseTable
+
+  BucketNameParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/noise/${EnvName}/bucket-name'
+      Type: String
+      Value: !Ref DataBucket
+
+  UserPoolIdParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/noise/${EnvName}/user-pool-id'
+      Type: String
+      Value: !Ref UserPool
+
+  UserPoolClientIdParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '/noise/${EnvName}/app-client-id'
+      Type: String
+      Value: !Ref UserPoolClient
+
+
+              ## API ##
+  NoiseHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Auth:
+        Authorizers:
+          CognitoJwtAuthorizer:
+            IdentitySource: "$request.header.Authorization"
+            JwtConfiguration:
+              issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}'
+              audience:
+                - !Ref UserPoolClient
+        DefaultAuthorizer: CognitoJwtAuthorizer   
+
+
+          ## INGEST LAMBDA ##
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'noise-ingest-${EnvName}'
+      Handler: app.handler
+      Runtime: python3.12
+      CodeUri: src/ingest/
+      Role: !Ref LabRoleArn                       
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref NoiseTable
+          EVENT_BUS_NAME: !Ref NoiseEventBus
+          DEFAULT_THRESHOLD_DBA: !Ref ThresholdDbA   # Fallback only. Each user's own threshold lives in the table at PK=USER#<id>, SK=SETTINGS and takes precedence (603: FR-05).
+      Events:
+        PostMetrics:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NoiseHttpApi
+            Method: POST
+            Path: /metrics
+        GetHistory:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NoiseHttpApi
+            Method: GET
+            Path: /history
+        # 603 FR-05: the threshold is user-configurable rather than a fixed stack-wide value, so it needs its own read/write routes.
+        GetSettings:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NoiseHttpApi
+            Method: GET
+            Path: /settings
+        PutSettings:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NoiseHttpApi
+            Method: PUT
+            Path: /settings
+
+
+            ## EVENTBRIDGE ##
+  NoiseEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub 'noise-events-${EnvName}'
+
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'noise-alerts-${EnvName}'
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+
+            ## SQS DLQ ##
+  ThresholdDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'noise-threshold-dlq-${EnvName}'
+      MessageRetentionPeriod: 1209600      # Retention period of 14 days
+
+  ThresholdDLQPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref ThresholdDLQ
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt ThresholdDLQ.Arn
+
+
+  ThresholdFailureQueue:   # CR-28: function errors land here; ThresholdDLQ only catches delivery failures
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'noise-threshold-failures-${EnvName}'
+      MessageRetentionPeriod: 1209600
+              ## THRESHOLD LAMBDA ##
+  ThresholdFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'noise-threshold-${EnvName}'
+      Handler: app.handler
+      Runtime: python3.12
+      CodeUri: src/threshold/
+      Role: !Ref LabRoleArn
+      EventInvokeConfig:   # CR-28: capture events that fail every retry
+        MaximumRetryAttempts: 2
+        DestinationConfig:
+          OnFailure:
+            Type: SQS
+            Destination: !GetAtt ThresholdFailureQueue.Arn
+      Environment:
+        Variables:
+          ALERT_TOPIC_ARN: !Ref AlertsTopic
+          THRESHOLD_DBA: !Ref ThresholdDbA    #fallback option, user's threshold setting takes precedence
+          TABLE_NAME: !Ref NoiseTable        # looks up saved threshold in table
+      Events:
+        MetricsReceived:
+          Type: EventBridgeRule
+          Properties:
+            EventBusName: !Ref NoiseEventBus
+            Pattern:
+              source:
+                - noise.ingest
+              detail-type:
+                - MetricsReceived
+            DeadLetterConfig:
+              Arn: !GetAtt ThresholdDLQ.Arn
+
+
+              ## SAM ##
+  SummaryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'noise-summary-${EnvName}'
+      Handler: app.handler
+      Runtime: python3.12
+      Timeout: 60
+      CodeUri: src/summary/
+      Role: !Ref LabRoleArn
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref NoiseTable
+          BUCKET_NAME: !Ref DataBucket
+
+
+            ## STEP FUNCTION ##
+  WeeklySummaryStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub 'noise-weekly-summary-${EnvName}'
+      Role: !Ref LabRoleArn                 
+      DefinitionSubstitutions:
+        SummaryFunctionArn: !GetAtt SummaryFunction.Arn
+        AlertsTopicArn: !Ref AlertsTopic
+      Definition:
+        StartAt: ComputeSummary
+        States:
+          ComputeSummary:
+            Type: Task
+            Resource: arn:aws:states:::lambda:invoke
+            Parameters:
+              FunctionName: '${SummaryFunctionArn}'
+              Payload: {}
+            ResultSelector:
+              message.$: $.Payload.message
+            ResultPath: $.summary
+            Retry:
+              - ErrorEquals:
+                  - States.ALL
+                IntervalSeconds: 2
+                MaxAttempts: 3
+                BackoffRate: 2.0
+            Next: PublishSummaryNotification
+          PublishSummaryNotification:
+            Type: Task
+            Resource: arn:aws:states:::sns:publish
+            Parameters:
+              TopicArn: '${AlertsTopicArn}'
+              Subject: Weekly noise exposure summary
+              Message.$: $.summary.message
+            End: true
+
+  ## WEEKLY EVENTBRIDGE TRIGGER ##
+  WeeklySummarySchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub 'noise-weekly-summary-schedule-${EnvName}'
+      ScheduleExpression: rate(7 days)
+      State: ENABLED
+      Targets:
+        - Arn: !Ref WeeklySummaryStateMachine
+          Id: WeeklySummaryTarget
+          RoleArn: !Ref LabRoleArn
+
+
+          ## KMS CUSTOMER KEY ##
+  NoiseKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub 'Customer-managed key for noise-exposure data (${EnvName}).'
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Id: noise-key-policy
+        Statement:
+          - Sid: EnableRootAccount
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowLabRoleUse
+            Effect: Allow
+            Principal:
+              AWS: !Ref LabRoleArn
+            Action:
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:DescribeKey
+              - kms:CreateGrant
+            Resource: '*'
+
+  NoiseKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/noise-${EnvName}'
+      TargetKeyId: !Ref NoiseKey
+
+
+        ## CLOUDWATCH ALARMS ##
+  IngestErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'noise-ingest-errors-${EnvName}'
+      AlarmDescription: Ingest Lambda errors detected.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref IngestFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+  ThresholdErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'noise-threshold-errors-${EnvName}'
+      AlarmDescription: Threshold Lambda errors detected.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ThresholdFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+  DlqMessagesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'noise-threshold-dlq-messages-${EnvName}'
+      AlarmDescription: Messages present in the threshold dead-letter queue.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt ThresholdDLQ.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+
+  FailureQueueAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'noise-threshold-failures-${EnvName}'
+      AlarmDescription: Threshold events failed every retry and are waiting for replay.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt ThresholdFailureQueue.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+        ## CLOUDWATCH DASHBOARD ##
+  NoiseDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub 'noise-exposure-${EnvName}'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric", "x": 0, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Lambda Errors",
+                "region": "${AWS::Region}",
+                "stat": "Sum", "period": 300,
+                "metrics": [
+                  ["AWS/Lambda","Errors","FunctionName","${IngestFunction}"],
+                  ["AWS/Lambda","Errors","FunctionName","${ThresholdFunction}"],
+                  ["AWS/Lambda","Errors","FunctionName","${SummaryFunction}"]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Lambda Invocations",
+                "region": "${AWS::Region}",
+                "stat": "Sum", "period": 300,
+                "metrics": [
+                  ["AWS/Lambda","Invocations","FunctionName","${IngestFunction}"],
+                  ["AWS/Lambda","Invocations","FunctionName","${ThresholdFunction}"],
+                  ["AWS/Lambda","Invocations","FunctionName","${SummaryFunction}"]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "Threshold DLQ depth",
+                "region": "${AWS::Region}",
+                "stat": "Maximum", "period": 300,
+                "metrics": [
+                  ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${ThresholdDLQ.QueueName}"],
+                  ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${ThresholdFailureQueue.QueueName}"]
+                ]
+              }
+            }
+          ]
+        }
+
+
+Outputs:
+  Environment:
+    Description: Environment name for this stack.
+    Value: !Ref EnvName
+  LabRoleArnInUse:
+    Description: LabRole ARN.
+    Value: !Ref LabRoleArn
+  ConfigNamespace:
+    Description: SSM Parameter Store namespace for app configurations.
+    Value: !Sub '/noise/${EnvName}'
+  TableName:
+    Description: DynamoDB table name.
+    Value: !Ref NoiseTable
+  TableStreamArn:
+    Description: DynamoDB Streams ARN.
+    Value: !GetAtt NoiseTable.StreamArn
+  BucketName:
+    Description: S3 data bucket name.
+    Value: !Ref DataBucket
+  UserPoolId:
+    Description: Cognito User Pool ID.
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Description: Cognito User Pool App Client ID.
+    Value: !Ref UserPoolClient
+  UserPoolIssuerUrl:
+    Description: Issuer URL (used by the API Gateway JWT authorizer).
+    Value: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}'
+  ApiBaseUrl:
+    Description: Base URL of the HTTP API (POST /metrics, GET /history).
+    Value: !Sub 'https://${NoiseHttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+  AlertsTopicArn:
+    Description: SNS topic ARN.
+    Value: !Ref AlertsTopic
+  EventBusName:
+    Description: EventBridge bus name.
+    Value: !Ref NoiseEventBus
+  ThresholdDlqUrl:
+    Description: SQS dead-letter queue.
+    Value: !Ref ThresholdDLQ
+  ThresholdFailureQueueUrl:
+    Description: SQS queue holding threshold events that failed every retry (CR-28).
+    Value: !Ref ThresholdFailureQueue
+  StateMachineArn:
+    Description: Step Functions ARN.
+    Value: !Ref WeeklySummaryStateMachine
+  KmsKeyId:
+    Description: Customer-managed KMS key id.
+    Value: !Ref NoiseKey
+  DashboardName:
+    Description: CloudWatch dashboard name.
+    Value: !Ref NoiseDashboard

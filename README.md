@@ -7,6 +7,8 @@ the mobile front end follows in Module 603.
 See `../Build_Sequence.md` for the full staged plan and `../Architecture_Diagram.drawio`
 for the architecture.
 
+**To redeploy the whole system (back end and app) from scratch, follow [DEPLOYMENT.md](DEPLOYMENT.md).**
+
 ## Lab constraints (important)
 - All execution roles use the pre-created **`LabRole`** — this template creates **no IAM roles**.
 - To be deployed in **us-east-1**.

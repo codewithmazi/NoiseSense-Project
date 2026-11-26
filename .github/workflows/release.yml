@@ -51,6 +51,9 @@ jobs:
     name: Deploy back end
     needs: [test-backend, test-app]   # nothing deploys unless every test passed
     runs-on: ubuntu-latest
+    concurrency:   # shared with cd.yml so two deploys never hit the stack at once
+      group: deploy-noise-exposure-backend-dev
+      cancel-in-progress: false
     outputs:
       user_pool_id: ${{ steps.outputs.outputs.user_pool_id }}
       client_id: ${{ steps.outputs.outputs.client_id }}
@@ -78,7 +81,8 @@ jobs:
             --parameter-overrides \
               EnvName=dev \
               LabRoleArn=${{ secrets.LAB_ROLE_ARN }} \
-              AlertEmail=${{ secrets.ALERT_EMAIL }}
+              AlertEmail=${{ secrets.ALERT_EMAIL }} \
+              DataBucketName=${{ vars.DATA_BUCKET_NAME || 'noise-exposure-data-cup2' }}
       - name: Read stack outputs for the app build
         id: outputs
         run: |
