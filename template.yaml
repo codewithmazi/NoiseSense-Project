@@ -23,6 +23,10 @@ Parameters:
     Type: String
     Default: ''
     Description: email to receive alerts.
+  OpsEmail:
+    Type: String
+    Default: ''
+    Description: email for operational alarms (CR-28); falls back to AlertEmail when empty.
   DataBucketName:
     Type: String
     Default: noise-exposure-data-cup2
@@ -39,6 +43,8 @@ Globals:
 
 Conditions:
   HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
+  HasOpsEmail: !Not [!Equals [!Ref OpsEmail, '']]
+  HasAnyOpsEmail: !Or [!Condition HasOpsEmail, !Condition HasAlertEmail]
 
 Resources:
   ## SSM ##
@@ -248,6 +254,17 @@ Resources:
       Endpoint: !Ref AlertEmail
 
 
+  OpsTopic:   # CR-28: operator alarms, kept apart from users' noise alerts
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'noise-ops-${EnvName}'
+  OpsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAnyOpsEmail
+    Properties:
+      TopicArn: !Ref OpsTopic
+      Protocol: email
+      Endpoint: !If [HasOpsEmail, !Ref OpsEmail, !Ref AlertEmail]
             ## SQS DLQ ##
   ThresholdDLQ:
     Type: AWS::SQS::Queue
@@ -270,6 +287,11 @@ Resources:
             Resource: !GetAtt ThresholdDLQ.Arn
 
 
+  ThresholdFailureQueue:   # CR-28: function errors land here; ThresholdDLQ only catches delivery failures
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'noise-threshold-failures-${EnvName}'
+      MessageRetentionPeriod: 1209600
               ## THRESHOLD LAMBDA ##
   ThresholdFunction:
     Type: AWS::Serverless::Function
@@ -279,6 +301,12 @@ Resources:
       Runtime: python3.12
       CodeUri: src/threshold/
       Role: !Ref LabRoleArn
+      EventInvokeConfig:   # CR-28: capture events that fail every retry
+        MaximumRetryAttempts: 2
+        DestinationConfig:
+          OnFailure:
+            Type: SQS
+            Destination: !GetAtt ThresholdFailureQueue.Arn
       Environment:
         Variables:
           ALERT_TOPIC_ARN: !Ref AlertsTopic
@@ -418,7 +446,9 @@ Resources:
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions:
-        - !Ref AlertsTopic
+        - !Ref OpsTopic
+      OKActions:   # CR-28: recovery is signalled too
+        - !Ref OpsTopic
 
   ThresholdErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -437,7 +467,9 @@ Resources:
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions:
-        - !Ref AlertsTopic
+        - !Ref OpsTopic
+      OKActions:   # CR-28: recovery is signalled too
+        - !Ref OpsTopic
 
   DlqMessagesAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -456,9 +488,31 @@ Resources:
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions:
-        - !Ref AlertsTopic
+        - !Ref OpsTopic
+      OKActions:   # CR-28: recovery is signalled too
+        - !Ref OpsTopic
 
 
+  FailureQueueAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'noise-threshold-failures-${EnvName}'
+      AlarmDescription: Threshold events failed every retry and are waiting for replay.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt ThresholdFailureQueue.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsTopic
+      OKActions:   # CR-28: recovery is signalled too
+        - !Ref OpsTopic
         ## CLOUDWATCH DASHBOARD ##
   NoiseDashboard:
     Type: AWS::CloudWatch::Dashboard
@@ -500,7 +554,8 @@ Resources:
                 "region": "${AWS::Region}",
                 "stat": "Maximum", "period": 300,
                 "metrics": [
-                  ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${ThresholdDLQ.QueueName}"]
+                  ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${ThresholdDLQ.QueueName}"],
+                  ["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${ThresholdFailureQueue.QueueName}"]
                 ]
               }
             }
@@ -542,12 +597,18 @@ Outputs:
   AlertsTopicArn:
     Description: SNS topic ARN.
     Value: !Ref AlertsTopic
+  OpsTopicArn:
+    Description: SNS topic for operational alarms (CR-28).
+    Value: !Ref OpsTopic
   EventBusName:
     Description: EventBridge bus name.
     Value: !Ref NoiseEventBus
   ThresholdDlqUrl:
     Description: SQS dead-letter queue.
     Value: !Ref ThresholdDLQ
+  ThresholdFailureQueueUrl:
+    Description: SQS queue holding threshold events that failed every retry (CR-28).
+    Value: !Ref ThresholdFailureQueue
   StateMachineArn:
     Description: Step Functions ARN.
     Value: !Ref WeeklySummaryStateMachine

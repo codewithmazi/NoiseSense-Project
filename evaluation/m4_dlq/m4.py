@@ -18,6 +18,7 @@ ENV = "dev"
 BUS = f"noise-events-{ENV}"
 FUNCTION = f"noise-threshold-{ENV}"
 TOPIC = f"noise-alerts-{ENV}"
+OPS_TOPIC = f"noise-ops-{ENV}"  # exists after CR-28
 QUEUES = {"eventbridge_dlq": f"noise-threshold-dlq-{ENV}",
           "failure_queue": f"noise-threshold-failures-{ENV}"}  # second exists after CR-28
 MAX_EVENTS = 10   # far below the 10-concurrent cap: one event per second, ~100 ms each
@@ -158,8 +159,10 @@ def metrics(minutes):
     fn = [{"Name": "FunctionName", "Value": FUNCTION}]
     cols = {"invocations": series("AWS/Lambda", "Invocations", fn),
             "errors": series("AWS/Lambda", "Errors", fn),
-            "sns_published": series("AWS/SNS", "NumberOfMessagesPublished",
-                                    [{"Name": "TopicName", "Value": TOPIC}])}
+            "user_alerts": series("AWS/SNS", "NumberOfMessagesPublished",
+                                  [{"Name": "TopicName", "Value": TOPIC}]),
+            "ops_alarms": series("AWS/SNS", "NumberOfMessagesPublished",
+                                 [{"Name": "TopicName", "Value": OPS_TOPIC}])}
     OUT.mkdir(exist_ok=True)
     path = OUT / f"m4_metrics_{end:%Y%m%dT%H%M}.csv"
     with open(path, "w", newline="") as f:

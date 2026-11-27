@@ -105,8 +105,9 @@ The workflow runs four jobs in order. `test-backend` (cfn-lint and unit tests) a
 then reads the stack outputs. `build-app` compiles the APK with those outputs built in, signs it,
 and publishes it with a SHA-256 checksum.
 
-After the first deploy, AWS emails `ALERT_EMAIL` a subscription request. Click **Confirm
-subscription**, otherwise no alerts arrive.
+After the first deploy, AWS emails `ALERT_EMAIL` two subscription requests: `noise-alerts`
+(users' noise alerts) and `noise-ops` (operational alarms, added by CR-28). Click **Confirm
+subscription** in both, otherwise those emails never arrive.
 
 From then on, every push to `main` redeploys the back end through `cd.yml`, after its tests
 pass. A new APK is built only from the Release workflow.

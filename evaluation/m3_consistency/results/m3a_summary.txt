@@ -1,0 +1,7 @@
+M3a write-then-read, run 2026-11-26 16:21 UTC, 400 requests at <= 5 req/s
+Pairs completed: 200 of 200
+Stale on first read: 0 (0.0%)
+  95% upper bound 1.5% (rule of three)
+Staleness window (stale reads only): none observed
+Never visible within 2000 ms: 0
+POST p50 167 ms, first GET p50 197 ms
