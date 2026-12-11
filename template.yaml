@@ -618,3 +618,4 @@ Outputs:
   DashboardName:
     Description: CloudWatch dashboard name.
     Value: !Ref NoiseDashboard
+
